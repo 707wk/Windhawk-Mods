@@ -2,7 +2,7 @@
 // @id              taskbar-small-running-indicator-w10
 // @name            任务栏小运行指示器 (Windows 10)
 // @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 并补齐按钮高亮的顶部两行
-// @version         5.3.0
+// @version         6.1.1
 // @author          giedriuslt, wk950
 // @github          https://github.com/giedriuslt
 // @include         explorer.exe
@@ -15,24 +15,6 @@
 - IndicatorLength: 16
   $name: 指示条长度
   $description: 非活动窗口指示条的长度(像素), 活动窗口为其 1.5 倍
-- DarkActiveColor: "#525252"
-  $name: 深色主题 - 活动窗口
-  $description: 顶部两行的颜色, 十六进制 RGB
-- DarkActiveHoverColor: "#636363"
-  $name: 深色主题 - 活动窗口悬停
-  $description: 顶部两行的颜色, 十六进制 RGB
-- DarkInactiveHoverColor: "#3C3C3C"
-  $name: 深色主题 - 非活动窗口悬停
-  $description: 顶部两行的颜色, 十六进制 RGB
-- LightActiveColor: "#525252"
-  $name: 浅色主题 - 活动窗口
-  $description: 顶部两行的颜色, 十六进制 RGB
-- LightActiveHoverColor: "#636363"
-  $name: 浅色主题 - 活动窗口悬停
-  $description: 顶部两行的颜色, 十六进制 RGB
-- LightInactiveHoverColor: "#3C3C3C"
-  $name: 浅色主题 - 非活动窗口悬停
-  $description: 顶部两行的颜色, 十六进制 RGB
 */
 // ==/WindhawkModSettings==
 
@@ -52,6 +34,10 @@
     会露出任务栏底色.
   * 在图标正下方绘制指示条. 活动窗口 24px 宽白色, 非活动窗口 16px 宽灰色,
     均为直角矩形.
+* 顶部两行用 `BitBlt` 从按钮内紧邻下方整块复制, 连同 32 位像素的 Alpha 通道
+  一起保留, 因此进度条、活动高亮、悬停和自定义任务栏颜色都能自动跟随, 不需要
+  按状态配置颜色. 注意不能用 `GetPixel` + `FillRect`: 那样会丢 Alpha, 颜色比
+  实际偏暗 20-30 级.
 * 指示条水平中心按"按钮左边缘 + 22px"定位(按 DPI 缩放), 与该按钮图标中心对齐.
 * 监听 `EVENT_SYSTEM_FOREGROUND`, 活动窗口切换时主动刷新任务栏, 避免按钮停留在
   旧状态直到鼠标划过.
@@ -61,8 +47,6 @@
 
 * 只支持原生 Windows 10 任务栏(水平, 顶部或底部). 不支持 Windows 11 的 XAML
   任务栏、ExplorerPatcher 经典任务栏和垂直任务栏.
-* 顶部两行使用固定颜色, 不随强调色或自定义任务栏颜色自动变化. 换主题或改了
-  任务栏颜色后, 在设置里按实测值调整浅色/深色两组颜色即可.
 * 指示条位置按 DPI 缩放; 如果任务栏使用小图标, 代码里的 `kIndicatorIconOffset`
   需要相应调整.
 * 原生进度条和闪烁效果仍由系统绘制, 但原生指示条矩形会被隐藏.
@@ -101,13 +85,6 @@ enum class WinVersion {
 WinVersion g_winVersion;
 
 std::atomic<int> g_indicatorLength{16};
-
-std::atomic<COLORREF> g_darkActive{RGB(0x52, 0x52, 0x52)};
-std::atomic<COLORREF> g_darkActiveHover{RGB(0x63, 0x63, 0x63)};
-std::atomic<COLORREF> g_darkInactiveHover{RGB(0x3C, 0x3C, 0x3C)};
-std::atomic<COLORREF> g_lightActive{RGB(0x52, 0x52, 0x52)};
-std::atomic<COLORREF> g_lightActiveHover{RGB(0x63, 0x63, 0x63)};
-std::atomic<COLORREF> g_lightInactiveHover{RGB(0x3C, 0x3C, 0x3C)};
 
 constexpr int kMinIndicatorLength = 4;
 constexpr int kIndicatorIconOffset = 22;
@@ -194,51 +171,6 @@ static void FlattenRect(RECT &rect)
     }
 }
 
-/* Find the task list window of the main taskbar */
-static HWND GetTaskListWindow()
-{
-    HWND hwndTray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (!hwndTray)
-    {
-        return nullptr;
-    }
-    HWND hwndRebar = FindWindowExW(hwndTray, nullptr, L"RebarWindow32", nullptr);
-    if (!hwndRebar)
-    {
-        return nullptr;
-    }
-    HWND hwndTaskBand = FindWindowExW(hwndRebar, nullptr, L"MSTaskSwWClass", nullptr);
-    if (!hwndTaskBand)
-    {
-        return nullptr;
-    }
-    return FindWindowExW(hwndTaskBand, nullptr, L"MSTaskListWClass", nullptr);
-}
-
-/* Check whether the mouse cursor is over the given taskbar button */
-static bool IsCursorOverButton(const RECT &buttonRect)
-{
-    POINT pt;
-    if (!GetCursorPos(&pt))
-    {
-        return false;
-    }
-
-    HWND hwndTaskList = GetTaskListWindow();
-    if (!hwndTaskList)
-    {
-        return false;
-    }
-
-    if (!ScreenToClient(hwndTaskList, &pt))
-    {
-        return false;
-    }
-
-    RECT rect = buttonRect;
-    return PtInRect(&rect, pt) != 0;
-}
-
 /* Draw the running indicator and the active button highlight */
 typedef void (* CALCON CTaskBtnGroup__DrawBar_t)(void *, HDC, const BUTTONRENDERINFO *, const BUTTONRENDERINFOSTATES *);
 CTaskBtnGroup__DrawBar_t CTaskBtnGroup__DrawBar_orig;
@@ -270,42 +202,22 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
     }
 
     // The native highlight starts below the indicator area and is drawn
-    // outside of _DrawBar, so it can not be extended here. Screen sampling
-    // always lags one frame, so the measured native colors are used with the
-    // brightening offset compensated.
+    // outside of _DrawBar, so it can not be extended here. Copy the pixel rows
+    // right below the top rows as a block. BitBlt keeps the source pixels as
+    // they are, including any alpha, unlike GetPixel + FillRect which loses it.
     int gapHeight = pRenderInfo->r1.bottom - pRenderInfo->r1.top;
-    if (gapHeight > 0 && gapHeight < 10)
+    int srcY = buttonRect.top + gapHeight;
+    if (gapHeight > 0 && gapHeight < 10 && srcY < buttonRect.bottom)
     {
-        bool hover = IsCursorOverButton(buttonRect);
-        if (active || hover)
+        int width = buttonRect.right - buttonRect.left;
+        int height = gapHeight;
+        if (srcY + height > buttonRect.bottom)
         {
-            COLORREF target;
-            if (light)
-            {
-                target = active ? (hover ? g_lightActiveHover.load() : g_lightActive.load())
-                                : g_lightInactiveHover.load();
-            }
-            else
-            {
-                target = active ? (hover ? g_darkActiveHover.load() : g_darkActive.load())
-                                : g_darkInactiveHover.load();
-            }
-
-            int r = (int)GetRValue(target) - 40;
-            int g = (int)GetGValue(target) - 40;
-            int b = (int)GetBValue(target) - 40;
-            if (r < 0) r = 0;
-            if (g < 0) g = 0;
-            if (b < 0) b = 0;
-
-            RECT gapRect = {
-                buttonRect.left,
-                buttonRect.top,
-                buttonRect.right,
-                buttonRect.top + gapHeight
-            };
-            FillSolidRect(hdc, gapRect, RGB(r, g, b));
+            height = buttonRect.bottom - srcY;
         }
+
+        BitBlt(hdc, buttonRect.left, buttonRect.top, width, height,
+               hdc, buttonRect.left, srcY, SRCCOPY);
     }
 
     int indicatorLength = g_indicatorLength.load();
@@ -519,32 +431,6 @@ WinVersion GetExplorerVersion()
     return WinVersion::Unsupported;
 }
 
-static COLORREF ParseColorSetting(PCWSTR name, COLORREF fallback)
-{
-    PCWSTR value = Wh_GetStringSetting(name);
-    if (!value)
-    {
-        return fallback;
-    }
-
-    PCWSTR p = value;
-    while (*p == L' ' || *p == L'\t' || *p == L'#')
-    {
-        p++;
-    }
-
-    wchar_t *end = nullptr;
-    unsigned long parsed = wcstoul(p, &end, 16);
-    COLORREF result = fallback;
-    if (end != p && parsed <= 0xFFFFFF)
-    {
-        result = RGB((parsed >> 16) & 0xFF, (parsed >> 8) & 0xFF, parsed & 0xFF);
-    }
-
-    Wh_FreeStringSetting(value);
-    return result;
-}
-
 void LoadSettings()
 {
     int indicatorLength = Wh_GetIntSetting(L"IndicatorLength");
@@ -553,13 +439,6 @@ void LoadSettings()
         indicatorLength = kMinIndicatorLength;
     }
     g_indicatorLength = indicatorLength;
-
-    g_darkActive = ParseColorSetting(L"DarkActiveColor", RGB(0x52, 0x52, 0x52));
-    g_darkActiveHover = ParseColorSetting(L"DarkActiveHoverColor", RGB(0x63, 0x63, 0x63));
-    g_darkInactiveHover = ParseColorSetting(L"DarkInactiveHoverColor", RGB(0x3C, 0x3C, 0x3C));
-    g_lightActive = ParseColorSetting(L"LightActiveColor", RGB(0x52, 0x52, 0x52));
-    g_lightActiveHover = ParseColorSetting(L"LightActiveHoverColor", RGB(0x63, 0x63, 0x63));
-    g_lightInactiveHover = ParseColorSetting(L"LightInactiveHoverColor", RGB(0x3C, 0x3C, 0x3C));
 }
 
 BOOL Wh_ModInit(void)
