@@ -2,7 +2,7 @@
 // @id              taskbar-small-running-indicator-w10
 // @name            任务栏小运行指示器 (Windows 10)
 // @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 并补齐按钮高亮的顶部两行
-// @version         6.1.1
+// @version         6.3.0
 // @author          giedriuslt, wk950
 // @github          https://github.com/giedriuslt
 // @include         explorer.exe
@@ -306,33 +306,10 @@ void RefreshTaskListWnd()
     }
 }
 
-static HANDLE g_initialRefreshTimer = nullptr;
-
-static void CALLBACK InitialRefreshCallback(PVOID, BOOLEAN)
-{
-    RefreshTaskListWnd();
-    if (g_initialRefreshTimer)
-    {
-        DeleteTimerQueueTimer(nullptr, g_initialRefreshTimer, nullptr);
-        g_initialRefreshTimer = nullptr;
-    }
-}
-
+/* Redraw the taskbar when the foreground window changes, otherwise buttons
+   keep their cached look until the mouse hovers over them */
 static HWINEVENTHOOK g_foregroundHook = nullptr;
-static HANDLE g_delayedRefreshTimer = nullptr;
 
-static void CALLBACK DelayedRefreshCallback(PVOID, BOOLEAN)
-{
-    RefreshTaskListWnd();
-    if (g_delayedRefreshTimer)
-    {
-        DeleteTimerQueueTimer(nullptr, g_delayedRefreshTimer, nullptr);
-        g_delayedRefreshTimer = nullptr;
-    }
-}
-
-/* Redraw the taskbar when the foreground window changes. The delayed second
-   redraw lets the next draw sample the updated screen colors. */
 static void CALLBACK ForegroundEventProc(
     HWINEVENTHOOK hWinEventHook,
     DWORD event,
@@ -354,14 +331,6 @@ static void CALLBACK ForegroundEventProc(
     (void)dwmsEventTime;
 
     RefreshTaskListWnd();
-
-    if (g_delayedRefreshTimer)
-    {
-        DeleteTimerQueueTimer(nullptr, g_delayedRefreshTimer, nullptr);
-        g_delayedRefreshTimer = nullptr;
-    }
-    CreateTimerQueueTimer(&g_delayedRefreshTimer, nullptr, DelayedRefreshCallback,
-                          nullptr, 150, 0, WT_EXECUTEONLYONCE);
 }
 
 VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen)
@@ -477,11 +446,6 @@ BOOL Wh_ModInit(void)
 void Wh_ModAfterInit()
 {
     RefreshTaskListWnd();
-
-    // The first invalidation may still use the cached button state, refresh
-    // once more shortly after
-    CreateTimerQueueTimer(&g_initialRefreshTimer, nullptr, InitialRefreshCallback,
-                          nullptr, 300, 0, WT_EXECUTEONLYONCE);
 }
 
 void Wh_ModSettingsChanged()
@@ -496,16 +460,6 @@ void Wh_ModUninit()
     {
         UnhookWinEvent(g_foregroundHook);
         g_foregroundHook = nullptr;
-    }
-    if (g_initialRefreshTimer)
-    {
-        DeleteTimerQueueTimer(nullptr, g_initialRefreshTimer, nullptr);
-        g_initialRefreshTimer = nullptr;
-    }
-    if (g_delayedRefreshTimer)
-    {
-        DeleteTimerQueueTimer(nullptr, g_delayedRefreshTimer, nullptr);
-        g_delayedRefreshTimer = nullptr;
     }
 
     RefreshTaskListWnd();
