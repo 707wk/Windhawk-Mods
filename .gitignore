@@ -1,0 +1,3 @@
+# 只跟踪 local@ 前缀的本地 mod
+*.wh.cpp
+!local@*.wh.cpp
