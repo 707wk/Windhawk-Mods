@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              taskbar-small-running-indicator-w10
 // @name            任务栏小运行指示器 (Windows 10)
-// @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 并补齐按钮高亮的顶部两行
-// @version         6.4.6
+// @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 补齐按钮高亮的顶部两行, 并可关闭按钮闪烁
+// @version         6.4.11
 // @author          giedriuslt, wk950
 // @github          https://github.com/giedriuslt
 // @include         explorer.exe
@@ -15,6 +15,9 @@
 - IndicatorLength: 8
   $name: 指示条长度
   $description: 非活动窗口指示条的长度(像素), 活动窗口为其 2.5 倍
+- EnableFlashing: false
+  $name: 保留按钮闪烁
+  $description: 开启后任务栏按钮仍会在窗口请求注意时变成橙色并闪烁; 关闭时按钮保持正常配色
 */
 // ==/WindhawkModSettings==
 
@@ -42,6 +45,18 @@
 * 监听 `EVENT_SYSTEM_FOREGROUND`, 活动窗口切换时主动刷新任务栏, 避免按钮停留在
   旧状态直到鼠标划过.
 * 深色/浅色主题通过注册表 `SystemUsesLightTheme` 区分.
+* hook `CTaskBtnGroup::_GetStatesFromRenderInfo`, 在系统算出渲染状态后清掉
+  `data[3]`(闪烁标志). 按钮因此不再使用橙色的注意色, 闪烁动画也失去了绘制依据.
+  `data[2]`(运行状态)保持不变, 不影响指示条.
+* hook `CTaskThumbnail::IsFlashing` 和 `CTaskListThumbnailWnd::_GetThumbnailStates`,
+  让任务栏缩略图预览也按非闪烁状态绘制, 预览弹窗不会出现橙色边框. 预览边框的颜色
+  取自状态结构的第 9 个字节(偏移 8), 清掉后边框恢复常规配色.
+
+## 设置
+
+* **指示条长度**: 非活动窗口指示条长度(像素), 活动窗口为其 2.5 倍.
+* **保留按钮闪烁**: 默认关闭. 关闭时, 窗口请求注意不会让任务栏按钮变成橙色并闪烁,
+  缩略图预览也不会出现橙色边框.
 
 ## 限制
 
@@ -50,6 +65,7 @@
 * 指示条位置按 DPI 缩放; 如果任务栏使用小图标, 代码里的 `kIndicatorIconOffset`
   需要相应调整.
 * 原生进度条和闪烁效果仍由系统绘制, 但原生指示条矩形会被隐藏.
+* 关闭闪烁后, 请求注意的窗口在任务栏上不再有任何视觉提示(按钮和缩略图预览都不再变色).
 
 ## 安装
 
@@ -85,6 +101,7 @@ enum class WinVersion {
 WinVersion g_winVersion;
 
 std::atomic<int> g_indicatorLength{8};
+std::atomic<bool> g_disableFlashing{true};
 
 constexpr int kMinIndicatorLength = 4;
 constexpr int kIndicatorIconOffset = 22;
@@ -268,6 +285,65 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
     FillSolidRect(hdc, bar, color);
 }
 
+/* The render states carry a flashing flag, and the button painter picks the
+   orange attention colors from it. Clear the flag so buttons keep their normal
+   look, which also stops the flashing because nothing is left to animate. */
+typedef void (* CALCON CTaskBtnGroup__GetStatesFromRenderInfo_t)(
+    void *, const BUTTONRENDERINFO *, bool, void *, BUTTONRENDERINFOSTATES *);
+CTaskBtnGroup__GetStatesFromRenderInfo_t CTaskBtnGroup__GetStatesFromRenderInfo_orig;
+void CALCON CTaskBtnGroup__GetStatesFromRenderInfo_hook(
+    void *pThis,
+    const BUTTONRENDERINFO *pRenderInfo,
+    bool unknown,
+    void *pTaskItem,
+    BUTTONRENDERINFOSTATES *pRenderStates
+)
+{
+    // The second parameter is 1 for every button, its meaning is unknown, so
+    // it is passed through unchanged.
+    CTaskBtnGroup__GetStatesFromRenderInfo_orig(
+        pThis, pRenderInfo, unknown, pTaskItem, pRenderStates);
+
+    // data[2] is the running state, data[3] is the flashing state
+    if (pRenderStates && g_disableFlashing.load())
+    {
+        pRenderStates->data[3] = 0;
+    }
+}
+
+/* The thumbnail preview paints its attention border from the same flashing
+   state, so report it as not flashing as well. */
+typedef int (* CALCON CTaskThumbnail__IsFlashing_t)(void *);
+CTaskThumbnail__IsFlashing_t CTaskThumbnail__IsFlashing_orig;
+int CALCON CTaskThumbnail__IsFlashing_hook(void *pThis)
+{
+    if (!g_disableFlashing.load())
+    {
+        return CTaskThumbnail__IsFlashing_orig(pThis);
+    }
+    return FALSE;
+}
+
+/* The preview border color comes from the thumbnail states, whose byte 8
+   toggles between 0 and 1 while the window is flashing. */
+typedef void (* CALCON CTaskListThumbnailWnd__GetThumbnailStates_t)(void *, int, void *);
+CTaskListThumbnailWnd__GetThumbnailStates_t CTaskListThumbnailWnd__GetThumbnailStates_orig;
+void CALCON CTaskListThumbnailWnd__GetThumbnailStates_hook(void *pThis, int index, void *pStates)
+{
+    CTaskListThumbnailWnd__GetThumbnailStates_orig(pThis, index, pStates);
+
+    if (!pStates || !g_disableFlashing.load())
+    {
+        return;
+    }
+
+    unsigned char *states = (unsigned char *)pStates;
+    if (states[8] != 0)
+    {
+        states[8] = 0;
+    }
+}
+
 bool HookWin10TaskbarSymbols()
 {
     WindhawkUtils::SYMBOL_HOOK explorerExeHooks[] = {
@@ -280,6 +356,35 @@ bool HookWin10TaskbarSymbols()
             (void **)&CTaskBtnGroup__DrawBar_orig,
             (void *)CTaskBtnGroup__DrawBar_hook,
             FALSE
+        },
+        {
+            {
+                L"private: void "
+                SCALCON
+                L" CTaskBtnGroup::_GetStatesFromRenderInfo(struct BUTTONRENDERINFO const &,"
+                L"bool,struct ITaskItem *,struct BUTTONRENDERINFOSTATES *)"
+            },
+            (void **)&CTaskBtnGroup__GetStatesFromRenderInfo_orig,
+            (void *)CTaskBtnGroup__GetStatesFromRenderInfo_hook,
+            TRUE
+        },
+        {
+            {
+                L"public: virtual int " SCALCON L" CTaskThumbnail::IsFlashing(void)"
+            },
+            (void **)&CTaskThumbnail__IsFlashing_orig,
+            (void *)CTaskThumbnail__IsFlashing_hook,
+            TRUE
+        },
+        {
+            {
+                L"private: void "
+                SCALCON
+                L" CTaskListThumbnailWnd::_GetThumbnailStates(int,struct ThumbnailStates *)"
+            },
+            (void **)&CTaskListThumbnailWnd__GetThumbnailStates_orig,
+            (void *)CTaskListThumbnailWnd__GetThumbnailStates_hook,
+            TRUE
         }
     };
 
@@ -408,6 +513,7 @@ void LoadSettings()
         indicatorLength = kMinIndicatorLength;
     }
     g_indicatorLength = indicatorLength;
+    g_disableFlashing = Wh_GetIntSetting(L"EnableFlashing") == 0;
 }
 
 BOOL Wh_ModInit(void)
