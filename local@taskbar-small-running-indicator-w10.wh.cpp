@@ -2,7 +2,7 @@
 // @id              taskbar-small-running-indicator-w10
 // @name            任务栏小运行指示器 (Windows 10)
 // @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 并补齐按钮高亮的顶部两行
-// @version         6.3.0
+// @version         6.4.6
 // @author          giedriuslt, wk950
 // @github          https://github.com/giedriuslt
 // @include         explorer.exe
@@ -12,9 +12,9 @@
 
 // ==WindhawkModSettings==
 /*
-- IndicatorLength: 16
+- IndicatorLength: 8
   $name: 指示条长度
-  $description: 非活动窗口指示条的长度(像素), 活动窗口为其 1.5 倍
+  $description: 非活动窗口指示条的长度(像素), 活动窗口为其 2.5 倍
 */
 // ==/WindhawkModSettings==
 
@@ -32,8 +32,8 @@
 * 原函数绘制完成后:
   * 补齐按钮顶部两行. 系统的高亮从指示条区域下方开始绘制, 隐藏指示条后这两行
     会露出任务栏底色.
-  * 在图标正下方绘制指示条. 活动窗口 24px 宽白色, 非活动窗口 16px 宽灰色,
-    均为直角矩形.
+  * 在图标正下方绘制指示条. 活动窗口 20px 宽, 深色任务栏为白色, 浅色任务栏为
+    近黑色; 非活动窗口 8px 宽深灰色. 均为直角矩形. 长度均按设置项缩放.
 * 顶部两行用 `BitBlt` 从按钮内紧邻下方整块复制, 连同 32 位像素的 Alpha 通道
   一起保留, 因此进度条、活动高亮、悬停和自定义任务栏颜色都能自动跟随, 不需要
   按状态配置颜色. 注意不能用 `GetPixel` + `FillRect`: 那样会丢 Alpha, 颜色比
@@ -84,7 +84,7 @@ enum class WinVersion {
 
 WinVersion g_winVersion;
 
-std::atomic<int> g_indicatorLength{16};
+std::atomic<int> g_indicatorLength{8};
 
 constexpr int kMinIndicatorLength = 4;
 constexpr int kIndicatorIconOffset = 22;
@@ -223,7 +223,7 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
     int indicatorLength = g_indicatorLength.load();
     if (active)
     {
-        indicatorLength = indicatorLength * 3 / 2;
+        indicatorLength = indicatorLength * 5 / 2;
     }
 
     // A pinned button without running windows has no indicator rectangle, do
@@ -262,7 +262,7 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
     }
     else
     {
-        color = light ? RGB(0x90, 0x90, 0x90) : RGB(0xD8, 0xD8, 0xD8);
+        color = light ? RGB(0x50, 0x50, 0x50) : RGB(0x98, 0x98, 0x98);
     }
 
     FillSolidRect(hdc, bar, color);
