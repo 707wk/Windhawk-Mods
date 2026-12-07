@@ -1,13 +1,13 @@
 // ==WindhawkMod==
 // @id              taskbar-small-running-indicator-w10
 // @name            任务栏小运行指示器 (Windows 10)
-// @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 补齐按钮高亮的顶部两行, 并可关闭按钮闪烁
-// @version         6.4.11
+// @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 补齐按钮高亮的顶部两行, 关闭按钮闪烁并可选用小圆点提示
+// @version         6.4.14
 // @author          giedriuslt, wk950
 // @github          https://github.com/giedriuslt
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lgdi32 -lversion
+// @compilerOptions -lgdi32 -lversion -lmsimg32
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
@@ -18,6 +18,9 @@
 - EnableFlashing: false
   $name: 保留按钮闪烁
   $description: 开启后任务栏按钮仍会在窗口请求注意时变成橙色并闪烁; 关闭时按钮保持正常配色
+- ShowFlashingDot: false
+  $name: 闪烁时显示圆点
+  $description: 开启后请求注意的按钮会在图标右下角显示带黑圈的圆点; 与是否保留按钮闪烁无关
 */
 // ==/WindhawkModSettings==
 
@@ -51,12 +54,19 @@
 * hook `CTaskThumbnail::IsFlashing` 和 `CTaskListThumbnailWnd::_GetThumbnailStates`,
   让任务栏缩略图预览也按非闪烁状态绘制, 预览弹窗不会出现橙色边框. 预览边框的颜色
   取自状态结构的第 9 个字节(偏移 8), 清掉后边框恢复常规配色.
+* 开启"闪烁时显示圆点"后, 请求注意的按钮在图标右下角显示一个带黑色描边的白色
+  圆点, 类似 VS Code 的未读提示, 与是否保留按钮闪烁无关. `_DrawBar` 先于图标绘制,
+  所以在其中画点会被图标盖住; 圆点改为在任务栏窗口释放绘制 DC(`ReleaseDC`)前画到
+  同一帧的 DC 上, 此时按钮和图标都已绘制完成. 圆点用预生成的抗锯齿位图混合到 DC,
+  小尺寸下也是平滑的圆形. 窗口不再请求注意后, 下一次重绘会清掉圆点.
 
 ## 设置
 
 * **指示条长度**: 非活动窗口指示条长度(像素), 活动窗口为其 2.5 倍.
 * **保留按钮闪烁**: 默认关闭. 关闭时, 窗口请求注意不会让任务栏按钮变成橙色并闪烁,
   缩略图预览也不会出现橙色边框.
+* **闪烁时显示圆点**: 默认关闭. 开启后, 请求注意的按钮会在图标右下角显示带黑圈的
+  圆点, 与是否保留按钮闪烁无关.
 
 ## 限制
 
@@ -65,7 +75,9 @@
 * 指示条位置按 DPI 缩放; 如果任务栏使用小图标, 代码里的 `kIndicatorIconOffset`
   需要相应调整.
 * 原生进度条和闪烁效果仍由系统绘制, 但原生指示条矩形会被隐藏.
-* 关闭闪烁后, 请求注意的窗口在任务栏上不再有任何视觉提示(按钮和缩略图预览都不再变色).
+* 关闭闪烁后, 只有在开启"闪烁时显示圆点"时, 请求注意的窗口才会在任务栏按钮上显示
+  圆点; 否则按钮和缩略图预览都没有提示.
+* 圆点位置按 24px 任务栏图标计算, 竖排任务栏或非默认图标尺寸下可能偏移.
 
 ## 安装
 
@@ -79,7 +91,9 @@
 
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cwchar>
 
@@ -102,11 +116,62 @@ WinVersion g_winVersion;
 
 std::atomic<int> g_indicatorLength{8};
 std::atomic<bool> g_disableFlashing{true};
+std::atomic<bool> g_showFlashingDot{false};
 
 constexpr int kMinIndicatorLength = 4;
 constexpr int kIndicatorIconOffset = 22;
 constexpr int kIndicatorHeight = 2;
 constexpr int kIndicatorGap = 2;
+
+constexpr int kTaskbarIconSize = 24;
+constexpr int kFlashingDotRadius = 8;
+constexpr int kFlashingDotOutline = 5;
+constexpr int kFlashingDotOffset = 2;
+constexpr int kFlashingDotColorR = 38;
+constexpr int kFlashingDotColorG = 37;
+constexpr int kFlashingDotColorB = 45;
+
+/* The flashing state is computed in _GetStatesFromRenderInfo and consumed in
+   _DrawBar during the same paint pass, so it is kept per drawing thread */
+constexpr int kMaxTrackedButtons = 64;
+
+thread_local void *tl_flashingButtonGroups[kMaxTrackedButtons];
+thread_local bool tl_flashingButtonStates[kMaxTrackedButtons];
+thread_local int tl_flashingButtonCount = 0;
+
+thread_local RECT tl_pendingFlashingDots[kMaxTrackedButtons];
+thread_local int tl_pendingFlashingDotCount = 0;
+
+static void SetButtonFlashing(void *pButtonGroup, bool flashing)
+{
+    for (int i = 0; i < tl_flashingButtonCount; i++)
+    {
+        if (tl_flashingButtonGroups[i] == pButtonGroup)
+        {
+            tl_flashingButtonStates[i] = flashing;
+            return;
+        }
+    }
+
+    if (flashing && tl_flashingButtonCount < kMaxTrackedButtons)
+    {
+        tl_flashingButtonGroups[tl_flashingButtonCount] = pButtonGroup;
+        tl_flashingButtonStates[tl_flashingButtonCount] = true;
+        tl_flashingButtonCount++;
+    }
+}
+
+static bool IsButtonFlashing(void *pButtonGroup)
+{
+    for (int i = 0; i < tl_flashingButtonCount; i++)
+    {
+        if (tl_flashingButtonGroups[i] == pButtonGroup)
+        {
+            return tl_flashingButtonStates[i];
+        }
+    }
+    return false;
+}
 
 typedef struct tagBUTTONRENDERINFO {
     DWORD flags;              // 0x00, unknown flags
@@ -218,6 +283,12 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
         return;
     }
 
+    if (g_showFlashingDot.load() && IsButtonFlashing(pThis) &&
+        tl_pendingFlashingDotCount < kMaxTrackedButtons)
+    {
+        tl_pendingFlashingDots[tl_pendingFlashingDotCount++] = buttonRect;
+    }
+
     // The native highlight starts below the indicator area and is drawn
     // outside of _DrawBar, so it can not be extended here. Copy the pixel rows
     // right below the top rows as a block. BitBlt keeps the source pixels as
@@ -285,6 +356,191 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
     FillSolidRect(hdc, bar, color);
 }
 
+/* GDI's Ellipse has no anti-aliasing, and a 10px unaliased circle looks like a
+   diamond on the taskbar, so the dot is rendered once into a premultiplied
+   32bpp bitmap and alpha blended in */
+static SRWLOCK g_flashingDotLock = SRWLOCK_INIT;
+static HDC g_flashingDotDc = nullptr;
+static HBITMAP g_flashingDotBitmap = nullptr;
+static HGDIOBJ g_flashingDotOldBitmap = nullptr;
+static int g_flashingDotPixels = 0;
+
+static void DestroyFlashingDotBitmap()
+{
+    if (g_flashingDotDc)
+    {
+        if (g_flashingDotOldBitmap)
+        {
+            SelectObject(g_flashingDotDc, g_flashingDotOldBitmap);
+        }
+        DeleteDC(g_flashingDotDc);
+        g_flashingDotDc = nullptr;
+    }
+    if (g_flashingDotBitmap)
+    {
+        DeleteObject(g_flashingDotBitmap);
+        g_flashingDotBitmap = nullptr;
+    }
+    g_flashingDotOldBitmap = nullptr;
+    g_flashingDotPixels = 0;
+}
+
+static bool CreateFlashingDotBitmap(int pixels)
+{
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = pixels;
+    bmi.bmiHeader.biHeight = -pixels;  // top-down rows
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = nullptr;
+    g_flashingDotBitmap =
+        CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!g_flashingDotBitmap || !bits)
+    {
+        return false;
+    }
+
+    g_flashingDotDc = CreateCompatibleDC(nullptr);
+    if (!g_flashingDotDc)
+    {
+        return false;
+    }
+    g_flashingDotOldBitmap = SelectObject(g_flashingDotDc, g_flashingDotBitmap);
+
+    const float radius = pixels / 2.0f;
+    const float outline = radius * kFlashingDotOutline / kFlashingDotRadius;
+    const float innerRadius = radius - outline;
+
+    unsigned char *pixel = (unsigned char *)bits;
+    for (int y = 0; y < pixels; y++)
+    {
+        for (int x = 0; x < pixels; x++, pixel += 4)
+        {
+            const float dx = x + 0.5f - radius;
+            const float dy = y + 0.5f - radius;
+            const float distance = std::sqrt(dx * dx + dy * dy);
+            const float coverage =
+                std::clamp(radius - distance + 0.5f, 0.0f, 1.0f);
+            const float inner =
+                std::clamp(innerRadius - distance + 0.5f, 0.0f, 1.0f);
+
+            // Premultiplied dot: the outline color fading into a white core
+            const float red =
+                kFlashingDotColorR + (255.0f - kFlashingDotColorR) * inner;
+            const float green =
+                kFlashingDotColorG + (255.0f - kFlashingDotColorG) * inner;
+            const float blue =
+                kFlashingDotColorB + (255.0f - kFlashingDotColorB) * inner;
+            pixel[0] = (unsigned char)(blue * coverage);
+            pixel[1] = (unsigned char)(green * coverage);
+            pixel[2] = (unsigned char)(red * coverage);
+            pixel[3] = (unsigned char)(coverage * 255);
+        }
+    }
+
+    g_flashingDotPixels = pixels;
+    return true;
+}
+
+static void DrawFlashingDot(HDC hdc, const RECT &buttonRect)
+{
+    const int dpi = GetDpi();
+    const int size = MulDiv(kFlashingDotRadius, dpi, 96) * 2;
+    if (size <= 0)
+    {
+        return;
+    }
+
+    const int iconSize = MulDiv(kTaskbarIconSize, dpi, 96);
+    const int offset = MulDiv(kFlashingDotOffset, dpi, 96);
+    int left = buttonRect.left + MulDiv(kIndicatorIconOffset, dpi, 96) +
+               iconSize / 2 - size + offset;
+    int top = (buttonRect.top + buttonRect.bottom) / 2 + iconSize / 2 - size +
+              offset;
+
+    // Keep the dot inside the button even with unusual button or icon sizes
+    if (left + size > buttonRect.right)
+    {
+        left = buttonRect.right - size;
+    }
+    if (top + size > buttonRect.bottom)
+    {
+        top = buttonRect.bottom - size;
+    }
+    if (left < buttonRect.left)
+    {
+        left = buttonRect.left;
+    }
+    if (top < buttonRect.top)
+    {
+        top = buttonRect.top;
+    }
+
+    AcquireSRWLockExclusive(&g_flashingDotLock);
+    if (g_flashingDotPixels != size)
+    {
+        DestroyFlashingDotBitmap();
+        CreateFlashingDotBitmap(size);
+    }
+
+    if (g_flashingDotPixels == size && g_flashingDotDc)
+    {
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        AlphaBlend(hdc, left, top, size, size, g_flashingDotDc, 0, 0, size,
+                   size, blend);
+    }
+    ReleaseSRWLockExclusive(&g_flashingDotLock);
+}
+
+static void FlushPendingFlashingDots(HWND hwnd, HDC hdc)
+{
+    if (tl_pendingFlashingDotCount == 0 || !hdc)
+    {
+        return;
+    }
+
+    wchar_t className[32];
+    if (!GetClassNameW(hwnd, className, ARRAYSIZE(className)) ||
+        wcscmp(className, L"MSTaskListWClass"))
+    {
+        return;
+    }
+
+    int count = tl_pendingFlashingDotCount;
+    tl_pendingFlashingDotCount = 0;
+    for (int i = 0; i < count; i++)
+    {
+        DrawFlashingDot(hdc, tl_pendingFlashingDots[i]);
+    }
+}
+
+/* The taskbar paints its buttons with a window DC obtained by GetDC, so the
+   dot is drawn right before that DC is released */
+typedef int (WINAPI *ReleaseDC_t)(HWND, HDC);
+ReleaseDC_t ReleaseDC_orig;
+
+int WINAPI ReleaseDC_hook(HWND hwnd, HDC hdc)
+{
+    FlushPendingFlashingDots(hwnd, hdc);
+    return ReleaseDC_orig(hwnd, hdc);
+}
+
+/* Kept as a fallback for paint passes that do use BeginPaint/EndPaint */
+typedef BOOL (WINAPI *EndPaint_t)(HWND, const PAINTSTRUCT *);
+EndPaint_t EndPaint_orig;
+
+BOOL WINAPI EndPaint_hook(HWND hwnd, const PAINTSTRUCT *pPaintStruct)
+{
+    if (pPaintStruct)
+    {
+        FlushPendingFlashingDots(hwnd, pPaintStruct->hdc);
+    }
+    return EndPaint_orig(hwnd, pPaintStruct);
+}
+
 /* The render states carry a flashing flag, and the button painter picks the
    orange attention colors from it. Clear the flag so buttons keep their normal
    look, which also stops the flashing because nothing is left to animate. */
@@ -305,9 +561,18 @@ void CALCON CTaskBtnGroup__GetStatesFromRenderInfo_hook(
         pThis, pRenderInfo, unknown, pTaskItem, pRenderStates);
 
     // data[2] is the running state, data[3] is the flashing state
-    if (pRenderStates && g_disableFlashing.load())
+    if (pRenderStates && (g_disableFlashing.load() || g_showFlashingDot.load()))
     {
-        pRenderStates->data[3] = 0;
+        // _DrawBar runs later in the same paint pass and draws the attention
+        // dot from this state
+        if (g_showFlashingDot.load())
+        {
+            SetButtonFlashing(pThis, pRenderStates->data[3] != 0);
+        }
+        if (g_disableFlashing.load())
+        {
+            pRenderStates->data[3] = 0;
+        }
     }
 }
 
@@ -514,6 +779,7 @@ void LoadSettings()
     }
     g_indicatorLength = indicatorLength;
     g_disableFlashing = Wh_GetIntSetting(L"EnableFlashing") == 0;
+    g_showFlashingDot = Wh_GetIntSetting(L"ShowFlashingDot") != 0;
 }
 
 BOOL Wh_ModInit(void)
@@ -535,6 +801,24 @@ BOOL Wh_ModInit(void)
 
     if (!HookWin10TaskbarSymbols())
     {
+        return FALSE;
+    }
+
+    EndPaint_t endPaint =
+        (EndPaint_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "EndPaint");
+    if (!endPaint ||
+        !WindhawkUtils::SetFunctionHook(endPaint, EndPaint_hook, &EndPaint_orig))
+    {
+        Wh_Log(L"Failed to hook EndPaint");
+        return FALSE;
+    }
+
+    ReleaseDC_t releaseDC =
+        (ReleaseDC_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "ReleaseDC");
+    if (!releaseDC ||
+        !WindhawkUtils::SetFunctionHook(releaseDC, ReleaseDC_hook, &ReleaseDC_orig))
+    {
+        Wh_Log(L"Failed to hook ReleaseDC");
         return FALSE;
     }
 
@@ -569,4 +853,8 @@ void Wh_ModUninit()
     }
 
     RefreshTaskListWnd();
+
+    AcquireSRWLockExclusive(&g_flashingDotLock);
+    DestroyFlashingDotBitmap();
+    ReleaseSRWLockExclusive(&g_flashingDotLock);
 }
