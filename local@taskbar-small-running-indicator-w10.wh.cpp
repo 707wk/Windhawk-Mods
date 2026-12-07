@@ -1,13 +1,13 @@
 // ==WindhawkMod==
 // @id              taskbar-small-running-indicator-w10
 // @name            任务栏小运行指示器 (Windows 10)
-// @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 补齐按钮高亮的顶部两行, 关闭按钮闪烁并可选用小圆点提示
-// @version         6.4.14
+// @description     把任务栏按钮的满宽运行指示线改为图标下方的小长条, 补齐按钮高亮的顶部两行, 保留系统原生的按钮闪烁
+// @version         6.5.1
 // @author          giedriuslt, wk950
 // @github          https://github.com/giedriuslt
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lgdi32 -lversion -lmsimg32
+// @compilerOptions -lgdi32
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
@@ -15,12 +15,6 @@
 - IndicatorLength: 8
   $name: 指示条长度
   $description: 非活动窗口指示条的长度(像素), 活动窗口为其 2.5 倍
-- EnableFlashing: false
-  $name: 保留按钮闪烁
-  $description: 开启后任务栏按钮仍会在窗口请求注意时变成橙色并闪烁; 关闭时按钮保持正常配色
-- ShowFlashingDot: false
-  $name: 闪烁时显示圆点
-  $description: 开启后请求注意的按钮会在图标右下角显示带黑圈的圆点; 与是否保留按钮闪烁无关
 */
 // ==/WindhawkModSettings==
 
@@ -30,6 +24,7 @@
 
 把 Windows 10 任务栏按钮下方那条和按钮等宽的运行指示线, 改成图标正下方的小长条,
 并补齐按钮高亮顶部缺失的两行, 让高亮完整覆盖整个按钮. 活动窗口的指示条更宽更亮.
+窗口请求注意时保留系统原生的橙色按钮闪烁.
 
 ## 工作原理
 
@@ -40,33 +35,22 @@
     会露出任务栏底色.
   * 在图标正下方绘制指示条. 活动窗口 20px 宽, 深色任务栏为白色, 浅色任务栏为
     近黑色; 非活动窗口 8px 宽深灰色. 均为直角矩形. 长度均按设置项缩放.
-* 顶部两行用 `BitBlt` 从按钮内紧邻下方整块复制, 连同 32 位像素的 Alpha 通道
-  一起保留, 因此进度条、活动高亮、悬停和自定义任务栏颜色都能自动跟随, 不需要
-  按状态配置颜色. 注意不能用 `GetPixel` + `FillRect`: 那样会丢 Alpha, 颜色比
-  实际偏暗 20-30 级.
+* 顶部两行在整帧绘制结束 (`ReleaseDC`/`EndPaint`) 时用 `BitBlt` 从按钮内紧邻
+  下方整块复制, 连同 32 位像素的 Alpha 通道一起保留. 此时闪烁动画的注意色已
+  覆盖按钮主体, 复制到的就是最终颜色, 所以进度条、活动高亮、悬停、闪烁和自定义
+  任务栏颜色都能自动跟随, 不需要按状态配置颜色. 如果在 `_DrawBar` 内立即复制,
+  闪烁时顶部两行会停留在动画叠加前的纯 attention 色, 与主体产生色差. 注意不能
+  用 `GetPixel` + `FillRect`: 那样会丢 Alpha, 颜色比实际偏暗 20-30 级.
 * 指示条水平中心按"按钮左边缘 + 22px"定位(按 DPI 缩放), 与该按钮图标中心对齐.
 * 监听 `EVENT_SYSTEM_FOREGROUND`, 活动窗口切换时主动刷新任务栏, 避免按钮停留在
   旧状态直到鼠标划过.
 * 深色/浅色主题通过注册表 `SystemUsesLightTheme` 区分.
-* hook `CTaskBtnGroup::_GetStatesFromRenderInfo`, 在系统算出渲染状态后清掉
-  `data[3]`(闪烁标志). 按钮因此不再使用橙色的注意色, 闪烁动画也失去了绘制依据.
-  `data[2]`(运行状态)保持不变, 不影响指示条.
-* hook `CTaskThumbnail::IsFlashing` 和 `CTaskListThumbnailWnd::_GetThumbnailStates`,
-  让任务栏缩略图预览也按非闪烁状态绘制, 预览弹窗不会出现橙色边框. 预览边框的颜色
-  取自状态结构的第 9 个字节(偏移 8), 清掉后边框恢复常规配色.
-* 开启"闪烁时显示圆点"后, 请求注意的按钮在图标右下角显示一个带黑色描边的白色
-  圆点, 类似 VS Code 的未读提示, 与是否保留按钮闪烁无关. `_DrawBar` 先于图标绘制,
-  所以在其中画点会被图标盖住; 圆点改为在任务栏窗口释放绘制 DC(`ReleaseDC`)前画到
-  同一帧的 DC 上, 此时按钮和图标都已绘制完成. 圆点用预生成的抗锯齿位图混合到 DC,
-  小尺寸下也是平滑的圆形. 窗口不再请求注意后, 下一次重绘会清掉圆点.
+* 不修改系统的闪烁 (attention) 状态, 窗口请求注意时按钮照常变橙并闪烁, 顶部两行
+  和指示条都会跟随当前帧的配色.
 
 ## 设置
 
 * **指示条长度**: 非活动窗口指示条长度(像素), 活动窗口为其 2.5 倍.
-* **保留按钮闪烁**: 默认关闭. 关闭时, 窗口请求注意不会让任务栏按钮变成橙色并闪烁,
-  缩略图预览也不会出现橙色边框.
-* **闪烁时显示圆点**: 默认关闭. 开启后, 请求注意的按钮会在图标右下角显示带黑圈的
-  圆点, 与是否保留按钮闪烁无关.
 
 ## 限制
 
@@ -75,9 +59,6 @@
 * 指示条位置按 DPI 缩放; 如果任务栏使用小图标, 代码里的 `kIndicatorIconOffset`
   需要相应调整.
 * 原生进度条和闪烁效果仍由系统绘制, 但原生指示条矩形会被隐藏.
-* 关闭闪烁后, 只有在开启"闪烁时显示圆点"时, 请求注意的窗口才会在任务栏按钮上显示
-  圆点; 否则按钮和缩略图预览都没有提示.
-* 圆点位置按 24px 任务栏图标计算, 竖排任务栏或非默认图标尺寸下可能偏移.
 
 ## 安装
 
@@ -89,11 +70,7 @@
 
 #include <windhawk_utils.h>
 
-#include <psapi.h>
-
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstddef>
 #include <cwchar>
 
@@ -105,73 +82,26 @@
 #define SCALCON L"__thiscall"
 #endif
 
-enum class WinVersion {
-    Unsupported,
-    Win10,
-    Win11,
-    Win11_24H2,
-};
-
-WinVersion g_winVersion;
-
 std::atomic<int> g_indicatorLength{8};
-std::atomic<bool> g_disableFlashing{true};
-std::atomic<bool> g_showFlashingDot{false};
 
 constexpr int kMinIndicatorLength = 4;
 constexpr int kIndicatorIconOffset = 22;
 constexpr int kIndicatorHeight = 2;
 constexpr int kIndicatorGap = 2;
 
-constexpr int kTaskbarIconSize = 24;
-constexpr int kFlashingDotRadius = 8;
-constexpr int kFlashingDotOutline = 5;
-constexpr int kFlashingDotOffset = 2;
-constexpr int kFlashingDotColorR = 38;
-constexpr int kFlashingDotColorG = 37;
-constexpr int kFlashingDotColorB = 45;
-
-/* The flashing state is computed in _GetStatesFromRenderInfo and consumed in
-   _DrawBar during the same paint pass, so it is kept per drawing thread */
 constexpr int kMaxTrackedButtons = 64;
 
-thread_local void *tl_flashingButtonGroups[kMaxTrackedButtons];
-thread_local bool tl_flashingButtonStates[kMaxTrackedButtons];
-thread_local int tl_flashingButtonCount = 0;
+/* Top row fills are queued in _DrawBar and applied at the end of the paint
+   pass. The attention animation paints over the button after _DrawBar, so
+   copying the rows right away would keep the pre-animation color. */
+struct TopFillRequest {
+    RECT buttonRect;
+    int srcY;
+    int height;
+};
 
-thread_local RECT tl_pendingFlashingDots[kMaxTrackedButtons];
-thread_local int tl_pendingFlashingDotCount = 0;
-
-static void SetButtonFlashing(void *pButtonGroup, bool flashing)
-{
-    for (int i = 0; i < tl_flashingButtonCount; i++)
-    {
-        if (tl_flashingButtonGroups[i] == pButtonGroup)
-        {
-            tl_flashingButtonStates[i] = flashing;
-            return;
-        }
-    }
-
-    if (flashing && tl_flashingButtonCount < kMaxTrackedButtons)
-    {
-        tl_flashingButtonGroups[tl_flashingButtonCount] = pButtonGroup;
-        tl_flashingButtonStates[tl_flashingButtonCount] = true;
-        tl_flashingButtonCount++;
-    }
-}
-
-static bool IsButtonFlashing(void *pButtonGroup)
-{
-    for (int i = 0; i < tl_flashingButtonCount; i++)
-    {
-        if (tl_flashingButtonGroups[i] == pButtonGroup)
-        {
-            return tl_flashingButtonStates[i];
-        }
-    }
-    return false;
-}
+thread_local TopFillRequest tl_pendingTopFills[kMaxTrackedButtons];
+thread_local int tl_pendingTopFillCount = 0;
 
 typedef struct tagBUTTONRENDERINFO {
     DWORD flags;              // 0x00, unknown flags
@@ -226,16 +156,6 @@ static bool IsLightTheme()
     return g_lightTheme;
 }
 
-static void FillSolidRect(HDC hdc, const RECT &rect, COLORREF color)
-{
-    HBRUSH brush = CreateSolidBrush(color);
-    if (brush)
-    {
-        FillRect(hdc, &rect, brush);
-        DeleteObject(brush);
-    }
-}
-
 /* Collapse a rectangle to zero thickness, keeping its span so that the
    original drawing code still sees a valid indicator area */
 static void FlattenRect(RECT &rect)
@@ -283,29 +203,27 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
         return;
     }
 
-    if (g_showFlashingDot.load() && IsButtonFlashing(pThis) &&
-        tl_pendingFlashingDotCount < kMaxTrackedButtons)
-    {
-        tl_pendingFlashingDots[tl_pendingFlashingDotCount++] = buttonRect;
-    }
-
     // The native highlight starts below the indicator area and is drawn
     // outside of _DrawBar, so it can not be extended here. Copy the pixel rows
-    // right below the top rows as a block. BitBlt keeps the source pixels as
-    // they are, including any alpha, unlike GetPixel + FillRect which loses it.
+    // right below the top rows as a block once the paint pass is over, so that
+    // layers painted after _DrawBar (the flashing attention animation) are
+    // included. BitBlt keeps the source pixels as they are, including any
+    // alpha, unlike GetPixel + FillRect which loses it.
     int gapHeight = pRenderInfo->r1.bottom - pRenderInfo->r1.top;
     int srcY = buttonRect.top + gapHeight;
     if (gapHeight > 0 && gapHeight < 10 && srcY < buttonRect.bottom)
     {
-        int width = buttonRect.right - buttonRect.left;
         int height = gapHeight;
         if (srcY + height > buttonRect.bottom)
         {
             height = buttonRect.bottom - srcY;
         }
 
-        BitBlt(hdc, buttonRect.left, buttonRect.top, width, height,
-               hdc, buttonRect.left, srcY, SRCCOPY);
+        if (tl_pendingTopFillCount < kMaxTrackedButtons)
+        {
+            tl_pendingTopFills[tl_pendingTopFillCount++] =
+                {buttonRect, srcY, height};
+        }
     }
 
     int indicatorLength = g_indicatorLength.load();
@@ -353,151 +271,17 @@ void CALCON CTaskBtnGroup__DrawBar_hook(
         color = light ? RGB(0x50, 0x50, 0x50) : RGB(0x98, 0x98, 0x98);
     }
 
-    FillSolidRect(hdc, bar, color);
+    HBRUSH brush = CreateSolidBrush(color);
+    if (brush)
+    {
+        FillRect(hdc, &bar, brush);
+        DeleteObject(brush);
+    }
 }
 
-/* GDI's Ellipse has no anti-aliasing, and a 10px unaliased circle looks like a
-   diamond on the taskbar, so the dot is rendered once into a premultiplied
-   32bpp bitmap and alpha blended in */
-static SRWLOCK g_flashingDotLock = SRWLOCK_INIT;
-static HDC g_flashingDotDc = nullptr;
-static HBITMAP g_flashingDotBitmap = nullptr;
-static HGDIOBJ g_flashingDotOldBitmap = nullptr;
-static int g_flashingDotPixels = 0;
-
-static void DestroyFlashingDotBitmap()
+static void FlushPendingTopFills(HWND hwnd, HDC hdc)
 {
-    if (g_flashingDotDc)
-    {
-        if (g_flashingDotOldBitmap)
-        {
-            SelectObject(g_flashingDotDc, g_flashingDotOldBitmap);
-        }
-        DeleteDC(g_flashingDotDc);
-        g_flashingDotDc = nullptr;
-    }
-    if (g_flashingDotBitmap)
-    {
-        DeleteObject(g_flashingDotBitmap);
-        g_flashingDotBitmap = nullptr;
-    }
-    g_flashingDotOldBitmap = nullptr;
-    g_flashingDotPixels = 0;
-}
-
-static bool CreateFlashingDotBitmap(int pixels)
-{
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = pixels;
-    bmi.bmiHeader.biHeight = -pixels;  // top-down rows
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void *bits = nullptr;
-    g_flashingDotBitmap =
-        CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!g_flashingDotBitmap || !bits)
-    {
-        return false;
-    }
-
-    g_flashingDotDc = CreateCompatibleDC(nullptr);
-    if (!g_flashingDotDc)
-    {
-        return false;
-    }
-    g_flashingDotOldBitmap = SelectObject(g_flashingDotDc, g_flashingDotBitmap);
-
-    const float radius = pixels / 2.0f;
-    const float outline = radius * kFlashingDotOutline / kFlashingDotRadius;
-    const float innerRadius = radius - outline;
-
-    unsigned char *pixel = (unsigned char *)bits;
-    for (int y = 0; y < pixels; y++)
-    {
-        for (int x = 0; x < pixels; x++, pixel += 4)
-        {
-            const float dx = x + 0.5f - radius;
-            const float dy = y + 0.5f - radius;
-            const float distance = std::sqrt(dx * dx + dy * dy);
-            const float coverage =
-                std::clamp(radius - distance + 0.5f, 0.0f, 1.0f);
-            const float inner =
-                std::clamp(innerRadius - distance + 0.5f, 0.0f, 1.0f);
-
-            // Premultiplied dot: the outline color fading into a white core
-            const float red =
-                kFlashingDotColorR + (255.0f - kFlashingDotColorR) * inner;
-            const float green =
-                kFlashingDotColorG + (255.0f - kFlashingDotColorG) * inner;
-            const float blue =
-                kFlashingDotColorB + (255.0f - kFlashingDotColorB) * inner;
-            pixel[0] = (unsigned char)(blue * coverage);
-            pixel[1] = (unsigned char)(green * coverage);
-            pixel[2] = (unsigned char)(red * coverage);
-            pixel[3] = (unsigned char)(coverage * 255);
-        }
-    }
-
-    g_flashingDotPixels = pixels;
-    return true;
-}
-
-static void DrawFlashingDot(HDC hdc, const RECT &buttonRect)
-{
-    const int dpi = GetDpi();
-    const int size = MulDiv(kFlashingDotRadius, dpi, 96) * 2;
-    if (size <= 0)
-    {
-        return;
-    }
-
-    const int iconSize = MulDiv(kTaskbarIconSize, dpi, 96);
-    const int offset = MulDiv(kFlashingDotOffset, dpi, 96);
-    int left = buttonRect.left + MulDiv(kIndicatorIconOffset, dpi, 96) +
-               iconSize / 2 - size + offset;
-    int top = (buttonRect.top + buttonRect.bottom) / 2 + iconSize / 2 - size +
-              offset;
-
-    // Keep the dot inside the button even with unusual button or icon sizes
-    if (left + size > buttonRect.right)
-    {
-        left = buttonRect.right - size;
-    }
-    if (top + size > buttonRect.bottom)
-    {
-        top = buttonRect.bottom - size;
-    }
-    if (left < buttonRect.left)
-    {
-        left = buttonRect.left;
-    }
-    if (top < buttonRect.top)
-    {
-        top = buttonRect.top;
-    }
-
-    AcquireSRWLockExclusive(&g_flashingDotLock);
-    if (g_flashingDotPixels != size)
-    {
-        DestroyFlashingDotBitmap();
-        CreateFlashingDotBitmap(size);
-    }
-
-    if (g_flashingDotPixels == size && g_flashingDotDc)
-    {
-        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        AlphaBlend(hdc, left, top, size, size, g_flashingDotDc, 0, 0, size,
-                   size, blend);
-    }
-    ReleaseSRWLockExclusive(&g_flashingDotLock);
-}
-
-static void FlushPendingFlashingDots(HWND hwnd, HDC hdc)
-{
-    if (tl_pendingFlashingDotCount == 0 || !hdc)
+    if (tl_pendingTopFillCount == 0 || !hdc)
     {
         return;
     }
@@ -509,22 +293,26 @@ static void FlushPendingFlashingDots(HWND hwnd, HDC hdc)
         return;
     }
 
-    int count = tl_pendingFlashingDotCount;
-    tl_pendingFlashingDotCount = 0;
+    int count = tl_pendingTopFillCount;
+    tl_pendingTopFillCount = 0;
     for (int i = 0; i < count; i++)
     {
-        DrawFlashingDot(hdc, tl_pendingFlashingDots[i]);
+        const TopFillRequest &request = tl_pendingTopFills[i];
+        const RECT &buttonRect = request.buttonRect;
+        BitBlt(hdc, buttonRect.left, buttonRect.top,
+               buttonRect.right - buttonRect.left, request.height, hdc,
+               buttonRect.left, request.srcY, SRCCOPY);
     }
 }
 
 /* The taskbar paints its buttons with a window DC obtained by GetDC, so the
-   dot is drawn right before that DC is released */
+   top rows are filled right before that DC is released */
 typedef int (WINAPI *ReleaseDC_t)(HWND, HDC);
 ReleaseDC_t ReleaseDC_orig;
 
 int WINAPI ReleaseDC_hook(HWND hwnd, HDC hdc)
 {
-    FlushPendingFlashingDots(hwnd, hdc);
+    FlushPendingTopFills(hwnd, hdc);
     return ReleaseDC_orig(hwnd, hdc);
 }
 
@@ -536,77 +324,9 @@ BOOL WINAPI EndPaint_hook(HWND hwnd, const PAINTSTRUCT *pPaintStruct)
 {
     if (pPaintStruct)
     {
-        FlushPendingFlashingDots(hwnd, pPaintStruct->hdc);
+        FlushPendingTopFills(hwnd, pPaintStruct->hdc);
     }
     return EndPaint_orig(hwnd, pPaintStruct);
-}
-
-/* The render states carry a flashing flag, and the button painter picks the
-   orange attention colors from it. Clear the flag so buttons keep their normal
-   look, which also stops the flashing because nothing is left to animate. */
-typedef void (* CALCON CTaskBtnGroup__GetStatesFromRenderInfo_t)(
-    void *, const BUTTONRENDERINFO *, bool, void *, BUTTONRENDERINFOSTATES *);
-CTaskBtnGroup__GetStatesFromRenderInfo_t CTaskBtnGroup__GetStatesFromRenderInfo_orig;
-void CALCON CTaskBtnGroup__GetStatesFromRenderInfo_hook(
-    void *pThis,
-    const BUTTONRENDERINFO *pRenderInfo,
-    bool unknown,
-    void *pTaskItem,
-    BUTTONRENDERINFOSTATES *pRenderStates
-)
-{
-    // The second parameter is 1 for every button, its meaning is unknown, so
-    // it is passed through unchanged.
-    CTaskBtnGroup__GetStatesFromRenderInfo_orig(
-        pThis, pRenderInfo, unknown, pTaskItem, pRenderStates);
-
-    // data[2] is the running state, data[3] is the flashing state
-    if (pRenderStates && (g_disableFlashing.load() || g_showFlashingDot.load()))
-    {
-        // _DrawBar runs later in the same paint pass and draws the attention
-        // dot from this state
-        if (g_showFlashingDot.load())
-        {
-            SetButtonFlashing(pThis, pRenderStates->data[3] != 0);
-        }
-        if (g_disableFlashing.load())
-        {
-            pRenderStates->data[3] = 0;
-        }
-    }
-}
-
-/* The thumbnail preview paints its attention border from the same flashing
-   state, so report it as not flashing as well. */
-typedef int (* CALCON CTaskThumbnail__IsFlashing_t)(void *);
-CTaskThumbnail__IsFlashing_t CTaskThumbnail__IsFlashing_orig;
-int CALCON CTaskThumbnail__IsFlashing_hook(void *pThis)
-{
-    if (!g_disableFlashing.load())
-    {
-        return CTaskThumbnail__IsFlashing_orig(pThis);
-    }
-    return FALSE;
-}
-
-/* The preview border color comes from the thumbnail states, whose byte 8
-   toggles between 0 and 1 while the window is flashing. */
-typedef void (* CALCON CTaskListThumbnailWnd__GetThumbnailStates_t)(void *, int, void *);
-CTaskListThumbnailWnd__GetThumbnailStates_t CTaskListThumbnailWnd__GetThumbnailStates_orig;
-void CALCON CTaskListThumbnailWnd__GetThumbnailStates_hook(void *pThis, int index, void *pStates)
-{
-    CTaskListThumbnailWnd__GetThumbnailStates_orig(pThis, index, pStates);
-
-    if (!pStates || !g_disableFlashing.load())
-    {
-        return;
-    }
-
-    unsigned char *states = (unsigned char *)pStates;
-    if (states[8] != 0)
-    {
-        states[8] = 0;
-    }
 }
 
 bool HookWin10TaskbarSymbols()
@@ -621,35 +341,6 @@ bool HookWin10TaskbarSymbols()
             (void **)&CTaskBtnGroup__DrawBar_orig,
             (void *)CTaskBtnGroup__DrawBar_hook,
             FALSE
-        },
-        {
-            {
-                L"private: void "
-                SCALCON
-                L" CTaskBtnGroup::_GetStatesFromRenderInfo(struct BUTTONRENDERINFO const &,"
-                L"bool,struct ITaskItem *,struct BUTTONRENDERINFOSTATES *)"
-            },
-            (void **)&CTaskBtnGroup__GetStatesFromRenderInfo_orig,
-            (void *)CTaskBtnGroup__GetStatesFromRenderInfo_hook,
-            TRUE
-        },
-        {
-            {
-                L"public: virtual int " SCALCON L" CTaskThumbnail::IsFlashing(void)"
-            },
-            (void **)&CTaskThumbnail__IsFlashing_orig,
-            (void *)CTaskThumbnail__IsFlashing_hook,
-            TRUE
-        },
-        {
-            {
-                L"private: void "
-                SCALCON
-                L" CTaskListThumbnailWnd::_GetThumbnailStates(int,struct ThumbnailStates *)"
-            },
-            (void **)&CTaskListThumbnailWnd__GetThumbnailStates_orig,
-            (void *)CTaskListThumbnailWnd__GetThumbnailStates_hook,
-            TRUE
         }
     };
 
@@ -657,23 +348,11 @@ bool HookWin10TaskbarSymbols()
 }
 void RefreshTaskListWnd()
 {
-    HWND hwndTray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (hwndTray)
-    {
-        HWND hwndRebar = FindWindowExW(hwndTray, nullptr, L"RebarWindow32", nullptr);
-        if (hwndRebar)
-        {
-            HWND hwndTaskBand = FindWindowExW(hwndRebar, nullptr, L"MSTaskSwWClass", nullptr);
-            if (hwndTaskBand)
-            {
-                HWND hwndTaskListWnd = FindWindowExW(hwndTaskBand, nullptr, L"MSTaskListWClass", nullptr);
-                if (hwndTaskListWnd)
-                {
-                    InvalidateRect(hwndTaskListWnd, nullptr, false);
-                }
-            }
-        }
-    }
+    HWND hwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (hwnd) hwnd = FindWindowExW(hwnd, nullptr, L"RebarWindow32", nullptr);
+    if (hwnd) hwnd = FindWindowExW(hwnd, nullptr, L"MSTaskSwWClass", nullptr);
+    if (hwnd) hwnd = FindWindowExW(hwnd, nullptr, L"MSTaskListWClass", nullptr);
+    if (hwnd) InvalidateRect(hwnd, nullptr, false);
 }
 
 /* Redraw the taskbar when the foreground window changes, otherwise buttons
@@ -681,93 +360,48 @@ void RefreshTaskListWnd()
 static HWINEVENTHOOK g_foregroundHook = nullptr;
 
 static void CALLBACK ForegroundEventProc(
-    HWINEVENTHOOK hWinEventHook,
+    HWINEVENTHOOK,
     DWORD event,
-    HWND hwnd,
+    HWND,
     LONG idObject,
-    LONG idChild,
-    DWORD dwEventThread,
-    DWORD dwmsEventTime)
+    LONG,
+    DWORD,
+    DWORD)
 {
     if (event != EVENT_SYSTEM_FOREGROUND || idObject != OBJID_WINDOW)
     {
         return;
     }
-    g_themeCached = false;
-    (void)hWinEventHook;
-    (void)hwnd;
-    (void)idChild;
-    (void)dwEventThread;
-    (void)dwmsEventTime;
 
+    g_themeCached = false;
     RefreshTaskListWnd();
 }
 
-VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen)
+/* The mod only works with the native Windows 10 taskbar, so check the OS
+   build. RtlGetVersion reports the real build without needing a manifest. */
+static bool IsWin10()
 {
-    void* pFixedFileInfo = nullptr;
-    UINT uPtrLen = 0;
+    typedef LONG (WINAPI *RtlGetVersion_t)(OSVERSIONINFOW *);
 
-    HRSRC hResource = FindResource(hModule, MAKEINTRESOURCE(VS_VERSION_INFO), RT_VERSION);
-    if (hResource)
+    auto rtlGetVersion = (RtlGetVersion_t)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (!rtlGetVersion)
     {
-        HGLOBAL hGlobal = LoadResource(hModule, hResource);
-        if (hGlobal)
-        {
-            void* pData = LockResource(hGlobal);
-            if (pData)
-            {
-                if (!VerQueryValue(pData, L"\\", &pFixedFileInfo, &uPtrLen) || uPtrLen == 0)
-                {
-                    pFixedFileInfo = nullptr;
-                    uPtrLen = 0;
-                }
-            }
-        }
+        return false;
     }
 
-    if (puPtrLen)
+    OSVERSIONINFOW versionInfo = {};
+    versionInfo.dwOSVersionInfoSize = sizeof(versionInfo);
+    if (rtlGetVersion(&versionInfo) != 0)
     {
-        *puPtrLen = uPtrLen;
+        return false;
     }
 
-    return (VS_FIXEDFILEINFO*)pFixedFileInfo;
-}
+    Wh_Log(L"Version: %lu.%lu.%lu", versionInfo.dwMajorVersion,
+           versionInfo.dwMinorVersion, versionInfo.dwBuildNumber);
 
-WinVersion GetExplorerVersion()
-{
-    VS_FIXEDFILEINFO* fixedFileInfo = GetModuleVersionInfo(nullptr, nullptr);
-    if (!fixedFileInfo)
-    {
-        return WinVersion::Unsupported;
-    }
-
-    WORD major = HIWORD(fixedFileInfo->dwFileVersionMS);
-    WORD minor = LOWORD(fixedFileInfo->dwFileVersionMS);
-    WORD build = HIWORD(fixedFileInfo->dwFileVersionLS);
-    WORD qfe = LOWORD(fixedFileInfo->dwFileVersionLS);
-
-    Wh_Log(L"Version: %u.%u.%u.%u", major, minor, build, qfe);
-
-    switch (major)
-    {
-        case 10:
-            if (build < 22000)
-            {
-                return WinVersion::Win10;
-            }
-            else if (build < 26100)
-            {
-                return WinVersion::Win11;
-            }
-            else
-            {
-                return WinVersion::Win11_24H2;
-            }
-            break;
-    }
-
-    return WinVersion::Unsupported;
+    return versionInfo.dwMajorVersion == 10 &&
+           versionInfo.dwBuildNumber < 22000;
 }
 
 void LoadSettings()
@@ -778,22 +412,13 @@ void LoadSettings()
         indicatorLength = kMinIndicatorLength;
     }
     g_indicatorLength = indicatorLength;
-    g_disableFlashing = Wh_GetIntSetting(L"EnableFlashing") == 0;
-    g_showFlashingDot = Wh_GetIntSetting(L"ShowFlashingDot") != 0;
 }
 
 BOOL Wh_ModInit(void)
 {
     LoadSettings();
 
-    g_winVersion = GetExplorerVersion();
-    if (g_winVersion == WinVersion::Unsupported)
-    {
-        Wh_Log(L"Unsupported Windows version");
-        return FALSE;
-    }
-
-    if (g_winVersion != WinVersion::Win10)
+    if (!IsWin10())
     {
         Wh_Log(L"Only the native Windows 10 taskbar is supported");
         return FALSE;
@@ -804,13 +429,14 @@ BOOL Wh_ModInit(void)
         return FALSE;
     }
 
+    // EndPaint only covers paint passes that do not use GetDC/ReleaseDC, so a
+    // failure here must not prevent the mod from loading
     EndPaint_t endPaint =
         (EndPaint_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "EndPaint");
     if (!endPaint ||
         !WindhawkUtils::SetFunctionHook(endPaint, EndPaint_hook, &EndPaint_orig))
     {
         Wh_Log(L"Failed to hook EndPaint");
-        return FALSE;
     }
 
     ReleaseDC_t releaseDC =
@@ -853,8 +479,4 @@ void Wh_ModUninit()
     }
 
     RefreshTaskListWnd();
-
-    AcquireSRWLockExclusive(&g_flashingDotLock);
-    DestroyFlashingDotBitmap();
-    ReleaseSRWLockExclusive(&g_flashingDotLock);
 }
