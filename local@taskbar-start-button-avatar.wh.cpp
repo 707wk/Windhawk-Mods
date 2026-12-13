@@ -2,7 +2,7 @@
 // @id              taskbar-start-button-avatar
 // @name            任务栏开始按钮头像 (Windows 10)
 // @description     把 Windows 10 任务栏开始按钮的图标替换为当前用户头像, 可自定义图片
-// @version         1.6
+// @version         1.7
 // @author          wk950
 // @include         explorer.exe
 // @architecture    x86-64
@@ -109,6 +109,8 @@ std::atomic<bool> g_stopping{false};
 UINT g_syncMessage = 0;
 UINT g_cleanupMessage = 0;
 ULONG_PTR g_gdiplusToken = 0;
+HANDLE g_stopEvent = nullptr;
+HANDLE g_attachThread = nullptr;
 
 struct AvatarState {
     HDC memoryDc = nullptr;
@@ -714,6 +716,7 @@ BOOL CALLBACK EnumStartProc(HWND hwnd, LPARAM lParam) {
         AttachStart(hwnd);
     }
 
+    ++*reinterpret_cast<int*>(lParam);
     return TRUE;
 }
 
@@ -733,12 +736,28 @@ BOOL CALLBACK EnumTaskbarProc(HWND hwnd, LPARAM lParam) {
         return TRUE;
     }
 
-    EnumChildWindows(hwnd, EnumStartProc, 0);
+    EnumChildWindows(hwnd, EnumStartProc, lParam);
     return TRUE;
 }
 
-void EnumerateStartButtons() {
-    EnumWindows(EnumTaskbarProc, 0);
+int EnumerateStartButtons() {
+    int startCount = 0;
+    EnumWindows(EnumTaskbarProc, reinterpret_cast<LPARAM>(&startCount));
+    return startCount;
+}
+
+DWORD WINAPI AttachLoopProc(LPVOID) {
+    // Wh_ModAfterInit may run inside the loader lock, give it a moment to finish.
+    WaitForSingleObject(g_stopEvent, 100);
+
+    while (!g_stopping.load(std::memory_order_relaxed)) {
+        // The taskbar may not exist yet when Explorer loads the mod at logon, so
+        // keep polling until the Start button shows up and after taskbar restarts.
+        const int startCount = EnumerateStartButtons();
+        WaitForSingleObject(g_stopEvent, startCount > 0 ? 2000 : 100);
+    }
+
+    return 0;
 }
 
 bool IsSupportedWindows() {
@@ -789,7 +808,21 @@ BOOL Wh_ModInit() {
 }
 
 void Wh_ModAfterInit() {
-    if (!g_stopping.load(std::memory_order_relaxed)) {
+    if (g_stopping.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_stopEvent) {
+        g_attachThread = CreateThread(nullptr, 0, AttachLoopProc, nullptr, 0, nullptr);
+    }
+
+    if (!g_attachThread) {
+        Wh_Log(L"Failed to create the taskbar attach thread.");
+        if (g_stopEvent) {
+            CloseHandle(g_stopEvent);
+            g_stopEvent = nullptr;
+        }
         EnumerateStartButtons();
     }
 }
@@ -804,6 +837,20 @@ void Wh_ModSettingsChanged() {
 
 void Wh_ModUninit() {
     g_stopping.store(true, std::memory_order_relaxed);
+
+    if (g_stopEvent) {
+        SetEvent(g_stopEvent);
+    }
+    if (g_attachThread) {
+        WaitForSingleObject(g_attachThread, INFINITE);
+        CloseHandle(g_attachThread);
+        g_attachThread = nullptr;
+    }
+    if (g_stopEvent) {
+        CloseHandle(g_stopEvent);
+        g_stopEvent = nullptr;
+    }
+
     EnumerateStartButtons();
 
     if (g_gdiplusToken) {
