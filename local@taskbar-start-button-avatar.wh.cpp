@@ -2,11 +2,11 @@
 // @id              taskbar-start-button-avatar
 // @name            任务栏开始按钮头像 (Windows 10)
 // @description     把 Windows 10 任务栏开始按钮的图标替换为当前用户头像, 可自定义图片
-// @version         1.5
+// @version         1.6
 // @author          wk950
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lgdiplus -ladvapi32 -lcomctl32 -lgdi32 -luser32 -lmsimg32
+// @compilerOptions -lgdiplus -ladvapi32 -lcomctl32 -lgdi32 -luser32
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
@@ -32,8 +32,8 @@
 
 ## 工作原理
 
-* 子类化开始按钮 (`Start`), 在它自己的 `WM_PAINT` 完成之后, 用 `AlphaBlend`
-  把预先渲染好的正方形头像绘制到开始按钮的 DC 上.
+* 子类化开始按钮 (`Start`), 在它自己的 `WM_PAINT` 完成之后, 用 `BitBlt`
+  把预先渲染好的正方形头像直接绘制到开始按钮的 DC 上.
 * 不创建额外的覆盖窗口, 鼠标点击, 右键菜单, 悬停高亮和开始菜单全部由
   开始按钮原生处理, 不需要窗口穿透技巧.
 * 在开始按钮的悬停, 按下和动画重绘 (`WM_MOUSEMOVE`, `WM_TIMER` 等) 之后
@@ -42,8 +42,6 @@
   Explorer 内部函数, 对 Explorer 更新不敏感.
 * 头像在开始按钮每次重绘后自动跟随其尺寸, DPI 和可见性, 支持任务栏自动隐藏,
   多显示器和垂直任务栏.
-* 每 10 秒检查一次系统账户头像文件. 在 Windows 设置里更换头像后, 任务栏头像
-  会自动更新, 不需要重启 Explorer.
 * 如果找不到任何头像图片, 会绘制一个默认的人形占位图.
 
 ## 设置
@@ -62,6 +60,7 @@
 * 头像绘制在开始按钮窗口内. 如果第三方主题把开始图标绘制在独立窗口或独立
   合成图层里, 头像可能仍会被盖住.
 * 头像使用正方形裁剪, 非正方形图片会按中心裁剪.
+* 更换账户头像后需要重新加载 mod (或重启 Explorer) 才会更新.
 
 ## 安装
 
@@ -81,10 +80,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
-#include <cwchar>
-#include <cwctype>
 #include <mutex>
 #include <new>
 #include <string>
@@ -95,7 +91,6 @@ using namespace Gdiplus;
 namespace {
 
 constexpr wchar_t kStateProperty[] = L"WhStartButtonAvatar.State";
-constexpr wchar_t kAttachedProperty[] = L"WhStartButtonAvatar.Attached";
 
 constexpr int kDefaultAvatarSize = 30;
 constexpr int kMinAvatarSize = 16;
@@ -111,18 +106,15 @@ bool g_drawBorder = false;
 
 std::atomic<uint32_t> g_generation{1};
 std::atomic<bool> g_stopping{false};
-HANDLE g_watchThread = nullptr;
 UINT g_syncMessage = 0;
 UINT g_cleanupMessage = 0;
 ULONG_PTR g_gdiplusToken = 0;
-bool g_gdiplusStarted = false;
 
 struct AvatarState {
     HDC memoryDc = nullptr;
     HBITMAP bitmap = nullptr;
     HGDIOBJ oldBitmap = nullptr;
-    int width = 0;
-    int height = 0;
+    int size = 0;
     uint32_t generation = 0;
 };
 
@@ -385,13 +377,6 @@ void LoadSettings() {
 
     int border = Wh_GetIntSetting(L"DrawBorder");
 
-    if (!customPath.empty()) {
-        std::wstring expanded = ExpandEnv(customPath);
-        if (!FileExistsNonEmpty(expanded)) {
-            Wh_Log(L"Custom avatar image was not found, falling back to the account picture.");
-        }
-    }
-
     std::lock_guard<std::mutex> lock(g_settingsMutex);
     g_customAvatarPath = std::move(customPath);
     g_avatarSize96 = size;
@@ -419,130 +404,7 @@ UINT GetDpiForWindowSafe(HWND hwnd) {
     return dpi ? dpi : 96;
 }
 
-bool RenderAvatarDib(AvatarState* state, int width, int height) {
-    if (!state || width < kMinDrawSize || height < kMinDrawSize) {
-        return false;
-    }
-
-    std::wstring path = ResolveAvatarPath();
-    Bitmap* source = nullptr;
-    if (!path.empty()) {
-        source = Bitmap::FromFile(path.c_str(), FALSE);
-        if (source && (source->GetLastStatus() != Ok || source->GetWidth() == 0 ||
-                       source->GetHeight() == 0)) {
-            delete source;
-            source = nullptr;
-        }
-    }
-
-    Bitmap canvas(width, height, PixelFormat32bppARGB);
-    if (canvas.GetLastStatus() != Ok) {
-        delete source;
-        return false;
-    }
-
-    {
-        Graphics graphics(&canvas);
-        graphics.SetCompositingMode(CompositingModeSourceOver);
-        graphics.SetCompositingQuality(CompositingQualityHighQuality);
-        graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-        graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        graphics.Clear(Color(255, 55, 65, 75));
-
-        if (source) {
-            int sourceWidth = static_cast<int>(source->GetWidth());
-            int sourceHeight = static_cast<int>(source->GetHeight());
-            double scale = (std::max)(static_cast<double>(width) / sourceWidth,
-                                      static_cast<double>(height) / sourceHeight);
-            int cropWidth =
-                (std::min)(static_cast<int>(std::lround(width / scale)), sourceWidth);
-            int cropHeight =
-                (std::min)(static_cast<int>(std::lround(height / scale)), sourceHeight);
-            int sourceX = (sourceWidth - cropWidth) / 2;
-            int sourceY = (sourceHeight - cropHeight) / 2;
-
-            ImageAttributes attributes;
-            attributes.SetWrapMode(WrapModeTileFlipXY);
-            graphics.DrawImage(source, Rect(0, 0, width, height), sourceX, sourceY, cropWidth,
-                               cropHeight, UnitPixel, &attributes);
-        } else {
-            SolidBrush background(Color(255, 92, 122, 153));
-            graphics.FillRectangle(&background, 0, 0, width, height);
-
-            SolidBrush foreground(Color(255, 245, 245, 245));
-            REAL unit = static_cast<REAL>((std::min)(width, height));
-            REAL headSize = unit * 0.30f;
-            graphics.FillEllipse(&foreground, width * 0.5f - headSize / 2, height * 0.22f,
-                                 headSize, headSize);
-            graphics.FillEllipse(&foreground, width * 0.5f - width * 0.34f, height * 0.62f,
-                                 width * 0.68f, height * 0.55f);
-        }
-
-        if (GetDrawBorder()) {
-            REAL borderWidth =
-                (std::max)(1.0f, static_cast<REAL>((std::min)(width, height)) / 30.0f);
-            REAL inset = borderWidth / 2.0f;
-            Pen border(Color(180, 255, 255, 255), borderWidth);
-            graphics.DrawRectangle(&border, inset, inset, width - borderWidth,
-                                   height - borderWidth);
-        }
-    }
-    delete source;
-
-    Rect lockRect(0, 0, width, height);
-    BitmapData sourceData = {};
-    if (canvas.LockBits(&lockRect, ImageLockModeRead, PixelFormat32bppARGB, &sourceData) != Ok) {
-        return false;
-    }
-
-    BITMAPINFO bitmapInfo = {};
-    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bitmapInfo.bmiHeader.biWidth = width;
-    bitmapInfo.bmiHeader.biHeight = -height;
-    bitmapInfo.bmiHeader.biPlanes = 1;
-    bitmapInfo.bmiHeader.biBitCount = 32;
-    bitmapInfo.bmiHeader.biCompression = BI_RGB;
-
-    void* dibBits = nullptr;
-    HBITMAP dib = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-    if (!dib || !dibBits) {
-        canvas.UnlockBits(&sourceData);
-        if (dib) {
-            DeleteObject(reinterpret_cast<HGDIOBJ>(dib));
-        }
-        return false;
-    }
-
-    HDC memoryDc = CreateCompatibleDC(nullptr);
-    if (!memoryDc) {
-        canvas.UnlockBits(&sourceData);
-        DeleteObject(reinterpret_cast<HGDIOBJ>(dib));
-        return false;
-    }
-
-    HGDIOBJ oldBitmap = SelectObject(memoryDc, reinterpret_cast<HGDIOBJ>(dib));
-
-    for (int y = 0; y < height; ++y) {
-        const BYTE* sourceRow =
-            sourceData.Stride >= 0
-                ? static_cast<const BYTE*>(sourceData.Scan0) +
-                      static_cast<ptrdiff_t>(y) * sourceData.Stride
-                : static_cast<const BYTE*>(sourceData.Scan0) +
-                      static_cast<ptrdiff_t>(height - 1 - y) * (-sourceData.Stride);
-        BYTE* destinationRow =
-            static_cast<BYTE*>(dibBits) + static_cast<size_t>(y) * width * 4;
-
-        for (int x = 0; x < width; ++x) {
-            destinationRow[x * 4 + 0] = sourceRow[x * 4 + 0];
-            destinationRow[x * 4 + 1] = sourceRow[x * 4 + 1];
-            destinationRow[x * 4 + 2] = sourceRow[x * 4 + 2];
-            destinationRow[x * 4 + 3] = 255;
-        }
-    }
-
-    canvas.UnlockBits(&sourceData);
-
+void ReleaseAvatarBitmap(AvatarState* state) {
     if (state->memoryDc) {
         if (state->oldBitmap) {
             SelectObject(state->memoryDc, state->oldBitmap);
@@ -553,17 +415,117 @@ bool RenderAvatarDib(AvatarState* state, int width, int height) {
         DeleteObject(reinterpret_cast<HGDIOBJ>(state->bitmap));
     }
 
+    state->memoryDc = nullptr;
+    state->bitmap = nullptr;
+    state->oldBitmap = nullptr;
+    state->size = 0;
+}
+
+bool RenderAvatarDib(AvatarState* state, int size) {
+    if (!state || size < kMinDrawSize) {
+        return false;
+    }
+
+    BITMAPINFO bitmapInfo = {};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = size;
+    bitmapInfo.bmiHeader.biHeight = -size;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+    void* dibBits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+    HDC memoryDc = dib ? CreateCompatibleDC(nullptr) : nullptr;
+    if (!dib || !dibBits || !memoryDc) {
+        if (memoryDc) {
+            DeleteDC(memoryDc);
+        }
+        if (dib) {
+            DeleteObject(reinterpret_cast<HGDIOBJ>(dib));
+        }
+        return false;
+    }
+
+    HGDIOBJ oldBitmap = SelectObject(memoryDc, reinterpret_cast<HGDIOBJ>(dib));
+
+    bool rendered = false;
+    Graphics* graphics = Graphics::FromHDC(memoryDc);
+    if (graphics) {
+        graphics->SetCompositingMode(CompositingModeSourceOver);
+        graphics->SetCompositingQuality(CompositingQualityHighQuality);
+        graphics->SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        graphics->SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        graphics->SetSmoothingMode(SmoothingModeAntiAlias);
+        graphics->Clear(Color(255, 55, 65, 75));
+
+        std::wstring path = ResolveAvatarPath();
+        Bitmap* source = path.empty() ? nullptr : Bitmap::FromFile(path.c_str(), FALSE);
+        if (source && (source->GetLastStatus() != Ok || source->GetWidth() == 0 ||
+                       source->GetHeight() == 0)) {
+            delete source;
+            source = nullptr;
+        }
+
+        if (source) {
+            int sourceWidth = static_cast<int>(source->GetWidth());
+            int sourceHeight = static_cast<int>(source->GetHeight());
+            double scale = (std::max)(static_cast<double>(size) / sourceWidth,
+                                      static_cast<double>(size) / sourceHeight);
+            int cropWidth =
+                (std::min)(static_cast<int>(std::lround(size / scale)), sourceWidth);
+            int cropHeight =
+                (std::min)(static_cast<int>(std::lround(size / scale)), sourceHeight);
+            int sourceX = (sourceWidth - cropWidth) / 2;
+            int sourceY = (sourceHeight - cropHeight) / 2;
+
+            ImageAttributes attributes;
+            attributes.SetWrapMode(WrapModeTileFlipXY);
+            graphics->DrawImage(source, Rect(0, 0, size, size), sourceX, sourceY, cropWidth,
+                                cropHeight, UnitPixel, &attributes);
+            delete source;
+        } else {
+            SolidBrush background(Color(255, 92, 122, 153));
+            graphics->FillRectangle(&background, 0, 0, size, size);
+
+            SolidBrush foreground(Color(255, 245, 245, 245));
+            REAL headSize = size * 0.30f;
+            graphics->FillEllipse(&foreground, size * 0.5f - headSize / 2, size * 0.22f,
+                                  headSize, headSize);
+            graphics->FillEllipse(&foreground, size * 0.5f - size * 0.34f, size * 0.62f,
+                                  size * 0.68f, size * 0.55f);
+        }
+
+        if (GetDrawBorder()) {
+            REAL borderWidth = (std::max)(1.0f, size / 30.0f);
+            REAL inset = borderWidth / 2.0f;
+            Pen border(Color(180, 255, 255, 255), borderWidth);
+            graphics->DrawRectangle(&border, inset, inset, size - borderWidth,
+                                    size - borderWidth);
+        }
+
+        rendered = graphics->GetLastStatus() == Ok;
+        delete graphics;
+    }
+
+    if (!rendered) {
+        SelectObject(memoryDc, oldBitmap);
+        DeleteDC(memoryDc);
+        DeleteObject(reinterpret_cast<HGDIOBJ>(dib));
+        return false;
+    }
+
+    ReleaseAvatarBitmap(state);
     state->memoryDc = memoryDc;
     state->bitmap = dib;
     state->oldBitmap = oldBitmap;
-    state->width = width;
-    state->height = height;
+    state->size = size;
     return true;
 }
 
 void DrawAvatarOnStart(HWND start) {
     auto* state = reinterpret_cast<AvatarState*>(GetPropW(start, kStateProperty));
-    if (!state || !state->memoryDc || state->width <= 0 || state->height <= 0) {
+    if (!state || !state->memoryDc || state->size <= 0) {
         return;
     }
 
@@ -572,16 +534,13 @@ void DrawAvatarOnStart(HWND start) {
         return;
     }
 
-    const int x = (client.right - state->width) / 2;
-    const int y = (client.bottom - state->height) / 2;
     HDC dc = GetDC(start);
     if (!dc) {
         return;
     }
 
-    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    AlphaBlend(dc, x, y, state->width, state->height, state->memoryDc, 0, 0,
-               state->width, state->height, blend);
+    BitBlt(dc, (client.right - state->size) / 2, (client.bottom - state->size) / 2,
+           state->size, state->size, state->memoryDc, 0, 0, SRCCOPY);
     ReleaseDC(start, dc);
 }
 
@@ -589,6 +548,25 @@ void UpdateAvatar(HWND start) {
     if (g_stopping.load(std::memory_order_relaxed) || !IsWindow(start)) {
         return;
     }
+
+    RECT client = {};
+    if (!GetClientRect(start, &client) || client.right <= 0 || client.bottom <= 0) {
+        return;
+    }
+
+    const int maxSize = static_cast<int>((std::min)(client.right, client.bottom));
+    if (maxSize < kMinDrawSize) {
+        return;
+    }
+
+    const int dpi = static_cast<int>(GetDpiForWindowSafe(start));
+    const int margin = MulDiv(kAvatarMargin, dpi, 96);
+    int limit = maxSize;
+    if (maxSize - margin * 2 >= kMinDrawSize) {
+        limit = maxSize - margin * 2;
+    }
+    const int drawSize =
+        std::clamp(MulDiv(GetAvatarSize96(), dpi, 96), kMinDrawSize, limit);
 
     auto* state = reinterpret_cast<AvatarState*>(GetPropW(start, kStateProperty));
     if (!state) {
@@ -599,34 +577,18 @@ void UpdateAvatar(HWND start) {
         SetPropW(start, kStateProperty, reinterpret_cast<HANDLE>(state));
     }
 
-    RECT client = {};
-    if (!GetClientRect(start, &client) || client.right <= 0 || client.bottom <= 0) {
+    const uint32_t generation = g_generation.load(std::memory_order_relaxed);
+    if (state->size == drawSize && state->generation == generation) {
         return;
     }
 
-    const int dpi = static_cast<int>(GetDpiForWindowSafe(start));
-    const int desiredSize = MulDiv(GetAvatarSize96(), dpi, 96);
-    const int margin = MulDiv(kAvatarMargin, dpi, 96);
-    int maxSize = (std::min)(client.right, client.bottom) - margin * 2;
-    if (maxSize < kMinDrawSize) {
-        maxSize = (std::min)(client.right, client.bottom);
+    if (!RenderAvatarDib(state, drawSize)) {
+        return;
     }
-    int drawSize = (std::min)(desiredSize, maxSize);
-    drawSize = std::clamp(drawSize, kMinDrawSize,
-                          static_cast<int>((std::min)(client.right, client.bottom)));
-    const int drawWidth = drawSize;
-    const int drawHeight = drawSize;
 
-    const uint32_t generation = g_generation.load(std::memory_order_relaxed);
-    if (state->width != drawWidth || state->height != drawHeight ||
-        state->generation != generation) {
-        if (!RenderAvatarDib(state, drawWidth, drawHeight)) {
-            return;
-        }
-        state->generation = generation;
-        InvalidateRect(start, nullptr, FALSE);
-        UpdateWindow(start);
-    }
+    state->generation = generation;
+    InvalidateRect(start, nullptr, FALSE);
+    UpdateWindow(start);
 }
 
 void FreeAvatarState(HWND start, bool repaint) {
@@ -634,17 +596,9 @@ void FreeAvatarState(HWND start, bool repaint) {
     if (!state) {
         return;
     }
-    RemovePropW(start, kStateProperty);
 
-    if (state->memoryDc) {
-        if (state->oldBitmap) {
-            SelectObject(state->memoryDc, state->oldBitmap);
-        }
-        DeleteDC(state->memoryDc);
-    }
-    if (state->bitmap) {
-        DeleteObject(reinterpret_cast<HGDIOBJ>(state->bitmap));
-    }
+    RemovePropW(start, kStateProperty);
+    ReleaseAvatarBitmap(state);
     delete state;
 
     if (repaint && IsWindow(start)) {
@@ -659,9 +613,7 @@ LRESULT CALLBACK StartSubclass(HWND hwnd,
                                LPARAM lParam,
                                DWORD_PTR refData) {
     if (message == g_syncMessage) {
-        if (!g_stopping.load(std::memory_order_relaxed)) {
-            UpdateAvatar(hwnd);
-        }
+        UpdateAvatar(hwnd);
         return 0;
     }
 
@@ -672,7 +624,6 @@ LRESULT CALLBACK StartSubclass(HWND hwnd,
 
     if (message == WM_NCDESTROY) {
         FreeAvatarState(hwnd, false);
-        RemovePropW(hwnd, kAttachedProperty);
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
@@ -702,7 +653,7 @@ LRESULT CALLBACK StartSubclass(HWND hwnd,
 }
 
 void AttachStart(HWND start) {
-    if (g_stopping.load(std::memory_order_relaxed) || !IsWindow(start)) {
+    if (!IsWindow(start)) {
         return;
     }
 
@@ -728,12 +679,10 @@ void AttachStart(HWND start) {
 
     std::lock_guard<std::mutex> lock(g_attachMutex);
 
-    if (!GetPropW(start, kAttachedProperty)) {
-        if (!WindhawkUtils::SetWindowSubclassFromAnyThread(start, StartSubclass, 0)) {
-            Wh_Log(L"Failed to subclass the Start button.");
-            return;
-        }
-        SetPropW(start, kAttachedProperty, reinterpret_cast<HANDLE>(1));
+    if (!GetPropW(start, kStateProperty) &&
+        !WindhawkUtils::SetWindowSubclassFromAnyThread(start, StartSubclass, 0)) {
+        Wh_Log(L"Failed to subclass the Start button.");
+        return;
     }
 
     SendMessageTimeoutW(start, g_syncMessage, 0, 0, SMTO_ABORTIFHUNG, 1000, nullptr);
@@ -748,7 +697,6 @@ void DetachStart(HWND start) {
 
     SendMessageTimeoutW(start, g_cleanupMessage, 0, 0, SMTO_ABORTIFHUNG, 2000, nullptr);
     WindhawkUtils::RemoveWindowSubclassFromAnyThread(start, StartSubclass);
-    RemovePropW(start, kAttachedProperty);
 }
 
 BOOL CALLBACK EnumStartProc(HWND hwnd, LPARAM lParam) {
@@ -789,68 +737,8 @@ BOOL CALLBACK EnumTaskbarProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-void SyncAllStartButtons() {
+void EnumerateStartButtons() {
     EnumWindows(EnumTaskbarProc, 0);
-}
-
-void DetachAllStartButtons() {
-    EnumWindows(EnumTaskbarProc, 0);
-}
-
-void CheckAvatarSourceChanged() {
-    static std::wstring lastPath;
-    static ULONGLONG lastSize = 0;
-    static FILETIME lastWriteTime = {};
-
-    std::wstring path = ResolveAvatarPath();
-    WIN32_FILE_ATTRIBUTE_DATA attributes = {};
-    ULONGLONG size = 0;
-    FILETIME writeTime = {};
-
-    if (!path.empty() &&
-        GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
-        ULARGE_INTEGER fileSize = {};
-        fileSize.LowPart = attributes.nFileSizeLow;
-        fileSize.HighPart = attributes.nFileSizeHigh;
-        size = fileSize.QuadPart;
-        writeTime = attributes.ftLastWriteTime;
-    }
-
-    if (path != lastPath || size != lastSize ||
-        CompareFileTime(&writeTime, &lastWriteTime) != 0) {
-        lastPath = std::move(path);
-        lastSize = size;
-        lastWriteTime = writeTime;
-        g_generation.fetch_add(1, std::memory_order_relaxed);
-    }
-}
-
-DWORD WINAPI WatchThread(LPVOID) {
-    int tick = 0;
-    while (!g_stopping.load(std::memory_order_relaxed)) {
-        SyncAllStartButtons();
-
-        if ((tick % 10) == 0) {
-            CheckAvatarSourceChanged();
-        }
-        tick++;
-
-        for (int i = 0; i < 10 && !g_stopping.load(std::memory_order_relaxed); ++i) {
-            Sleep(100);
-        }
-    }
-
-    return 0;
-}
-
-void StopWatchThread() {
-    if (!g_watchThread) {
-        return;
-    }
-
-    WaitForSingleObject(g_watchThread, 5000);
-    CloseHandle(g_watchThread);
-    g_watchThread = nullptr;
 }
 
 bool IsSupportedWindows() {
@@ -883,9 +771,9 @@ BOOL Wh_ModInit() {
     GdiplusStartupInput gdiplusInput;
     if (GdiplusStartup(&g_gdiplusToken, &gdiplusInput, nullptr) != Ok) {
         Wh_Log(L"GDI+ startup failed.");
+        g_gdiplusToken = 0;
         return FALSE;
     }
-    g_gdiplusStarted = true;
 
     g_syncMessage = RegisterWindowMessageW(L"WhStartButtonAvatar.Sync");
     g_cleanupMessage = RegisterWindowMessageW(L"WhStartButtonAvatar.Cleanup");
@@ -893,28 +781,16 @@ BOOL Wh_ModInit() {
         Wh_Log(L"RegisterWindowMessageW failed.");
         GdiplusShutdown(g_gdiplusToken);
         g_gdiplusToken = 0;
-        g_gdiplusStarted = false;
         return FALSE;
     }
 
     LoadSettings();
-    g_stopping.store(false, std::memory_order_relaxed);
-
-    g_watchThread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr);
-    if (!g_watchThread) {
-        Wh_Log(L"Failed to create the watch thread.");
-        GdiplusShutdown(g_gdiplusToken);
-        g_gdiplusToken = 0;
-        g_gdiplusStarted = false;
-        return FALSE;
-    }
-
     return TRUE;
 }
 
 void Wh_ModAfterInit() {
     if (!g_stopping.load(std::memory_order_relaxed)) {
-        SyncAllStartButtons();
+        EnumerateStartButtons();
     }
 }
 
@@ -922,24 +798,16 @@ void Wh_ModSettingsChanged() {
     LoadSettings();
     g_generation.fetch_add(1, std::memory_order_relaxed);
     if (!g_stopping.load(std::memory_order_relaxed)) {
-        SyncAllStartButtons();
+        EnumerateStartButtons();
     }
-}
-
-void Wh_ModBeforeUninit() {
-    g_stopping.store(true, std::memory_order_relaxed);
-    StopWatchThread();
-    DetachAllStartButtons();
 }
 
 void Wh_ModUninit() {
     g_stopping.store(true, std::memory_order_relaxed);
-    StopWatchThread();
-    DetachAllStartButtons();
+    EnumerateStartButtons();
 
-    if (g_gdiplusStarted) {
+    if (g_gdiplusToken) {
         GdiplusShutdown(g_gdiplusToken);
         g_gdiplusToken = 0;
-        g_gdiplusStarted = false;
     }
 }
